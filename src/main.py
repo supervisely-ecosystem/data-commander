@@ -395,6 +395,40 @@ def maybe_replace(src: List, dst: List, to_rename: Dict, existing: Dict):
     return src, dst
 
 
+def is_name_taken_error(e: Exception) -> bool:
+    return (
+        isinstance(e, requests.exceptions.HTTPError)
+        and e.response is not None
+        and e.response.status_code == 400
+        and "already exists" in e.response.text
+    )
+
+
+def add_skipping_taken_names(add_f, names: List[str], infos: List, list_dst_f):
+    """Add items for the "skip" conflict mode: `add_f(names, infos)` returns the added infos.
+
+    The destination is read once before the copy. If another task adds some of the same names
+    meanwhile, the server rejects the whole request with 400 "already exists": re-read the
+    destination, skip the items whose names are taken now and add the rest once more.
+    Returns the source infos that were added and their copies, in the same order.
+    """
+    try:
+        return infos, add_f(names, infos)
+    except Exception as e:
+        if not is_name_taken_error(e):
+            raise
+    taken = {info.name for info in list_dst_f()}
+    keep = [i for i, name in enumerate(names) if name not in taken]
+    logger.info(
+        "Names were taken in the destination during the copy. Skipped %d items",
+        len(names) - len(keep),
+    )
+    if len(keep) == 0:
+        return [], []
+    infos = [infos[i] for i in keep]
+    return infos, add_f([names[i] for i in keep], infos)
+
+
 def clone_images_with_annotations(
     image_infos: List[sly.ImageInfo],
     dst_dataset_id: int,
@@ -436,14 +470,20 @@ def clone_images_with_annotations(
         infos,
         options,
     ):
-        uploaded = api_utils.images_bulk_add(
-            api,
-            dst_dataset_id,
-            names,
-            infos,
-            perserve_dates=options[JSONKEYS.PRESERVE_SRC_DATE],
-        )
-        return infos, uploaded
+        def _add(names, infos):
+            return api_utils.images_bulk_add(
+                api,
+                dst_dataset_id,
+                names,
+                infos,
+                perserve_dates=options[JSONKEYS.PRESERVE_SRC_DATE],
+            )
+
+        if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] == JSONKEYS.CONFLICT_SKIP:
+            return add_skipping_taken_names(
+                _add, names, infos, lambda: api.image.get_list(dst_dataset_id)
+            )
+        return infos, _add(names, infos)
 
     def _copy_anns(src: List[sly.ImageInfo], dst: List[sly.ImageInfo]):
         by_dataset = defaultdict(list)
@@ -470,7 +510,7 @@ def clone_images_with_annotations(
 
     reserved_names = set(existing.keys())
     to_rename = {}  # {new_name: old_name}
-    upload_images_tasks = []
+    upload_images_tasks = {}  # {task: batch size}
     for src_image_infos_batch in sly.batched(image_infos, UPLOAD_IMAGES_BATCH_SIZE):
         names = [info.name for info in src_image_infos_batch]
         now = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
@@ -509,20 +549,23 @@ def clone_images_with_annotations(
                     ):
                         to_rename[names[i]] = name
                     reserved_names.add(new_name)
-        upload_images_tasks.append(
-            executor.submit(
-                _copy_imgs,
-                names=names,
-                infos=src_image_infos_batch,
-                options=options,
-            )
+        task = executor.submit(
+            _copy_imgs,
+            names=names,
+            infos=src_image_infos_batch,
+            options=options,
         )
+        upload_images_tasks[task] = len(src_image_infos_batch)
 
     replace_tasks = []
     local_executor = ThreadPoolExecutor(max_workers=5)
     src_id_to_dst_image_info = {}
     for task in as_completed(upload_images_tasks):
         src_image_infos, uploaded_images_infos = task.result()
+        if progress_cb is not None:
+            progress_cb(upload_images_tasks[task] - len(src_image_infos))
+        if len(src_image_infos) == 0:
+            continue
         for s, d in zip(src_image_infos, uploaded_images_infos):
             src_id_to_dst_image_info[s.id] = d
         if options[JSONKEYS.CLONE_ANNOTATIONS]:
@@ -556,7 +599,12 @@ def clone_images_with_annotations(
         if progress_cb is not None:
             progress_cb(len(src))
 
-    return [src_id_to_dst_image_info[info.id] for info in image_infos]
+    # an item skipped because its name was taken during the copy has no copy
+    return [
+        src_id_to_dst_image_info[info.id]
+        for info in image_infos
+        if info.id in src_id_to_dst_image_info
+    ]
 
 
 def clone_videos_with_annotations(
@@ -582,18 +630,22 @@ def clone_videos_with_annotations(
 
     def _copy_videos(
         names: List[str],
-        ids: List[int],
-        metas: List[Dict],
         infos: List[sly.api.video_api.VideoInfo],
     ):
-        uploaded = api.video.upload_ids(
-            dst_dataset_id,
-            names=names,
-            ids=ids,
-            metas=metas,
-            infos=infos,
-        )
-        return infos, uploaded
+        def _add(names, infos):
+            return api.video.upload_ids(
+                dst_dataset_id,
+                names=names,
+                ids=[info.id for info in infos],
+                metas=[info.meta for info in infos],
+                infos=infos,
+            )
+
+        if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] == JSONKEYS.CONFLICT_SKIP:
+            return add_skipping_taken_names(
+                _add, names, infos, lambda: api.video.get_list(dst_dataset_id)
+            )
+        return infos, _add(names, infos)
 
     def _copy_anns(
         src: List[sly.api.video_api.VideoInfo], dst: List[sly.api.video_api.VideoInfo]
@@ -646,11 +698,9 @@ def clone_videos_with_annotations(
         return maybe_replace(src, dst, to_rename, existing)
 
     to_rename = {}
-    upload_videos_tasks = []
+    upload_videos_tasks = {}  # {task: batch size}
     for src_video_infos in sly.batched(video_infos):
         names = [info.name for info in src_video_infos]
-        ids = [info.id for info in src_video_infos]
-        metas = [info.meta for info in src_video_infos]
         now = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
         if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] in [
@@ -672,21 +722,22 @@ def clone_videos_with_annotations(
                     ):
                         to_rename[names[i]] = name
 
-        upload_videos_tasks.append(
-            executor.submit(
-                _copy_videos,
-                names=names,
-                ids=ids,
-                metas=metas,
-                infos=src_video_infos,
-            )
+        task = executor.submit(
+            _copy_videos,
+            names=names,
+            infos=src_video_infos,
         )
+        upload_videos_tasks[task] = len(src_video_infos)
 
     local_executor = ThreadPoolExecutor(max_workers=5)
     replace_tasks = []
     src_id_to_dst_info = {}
     for task in as_completed(upload_videos_tasks):
         src_video_infos, uploaded_video_infos = task.result()
+        if progress_cb is not None:
+            progress_cb(upload_videos_tasks[task] - len(src_video_infos))
+        if len(src_video_infos) == 0:
+            continue
         for s, d in zip(src_video_infos, uploaded_video_infos):
             src_id_to_dst_info[s.id] = d
         replace_tasks.append(
@@ -700,7 +751,8 @@ def clone_videos_with_annotations(
         if progress_cb is not None:
             progress_cb(len(src))
 
-    return [src_id_to_dst_info[info.id] for info in video_infos]
+    # an item skipped because its name was taken during the copy has no copy
+    return [src_id_to_dst_info[info.id] for info in video_infos if info.id in src_id_to_dst_info]
 
 
 def clone_volumes_with_annotations(
@@ -720,17 +772,21 @@ def clone_volumes_with_annotations(
 
     def _copy_volumes(
         names: List[str],
-        hashes: List[str],
-        metas: List[Dict],
         infos: List[sly.api.volume_api.VolumeInfo],
     ):
-        uploaded = api.volume.upload_hashes(
-            dataset_id=dst_dataset_id,
-            names=names,
-            hashes=hashes,
-            metas=metas,
-        )
-        return infos, uploaded
+        def _add(names, infos):
+            return api.volume.upload_hashes(
+                dataset_id=dst_dataset_id,
+                names=names,
+                hashes=[info.hash for info in infos],
+                metas=[info.meta for info in infos],
+            )
+
+        if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] == JSONKEYS.CONFLICT_SKIP:
+            return add_skipping_taken_names(
+                _add, names, infos, lambda: api.volume.get_list(dst_dataset_id)
+            )
+        return infos, _add(names, infos)
 
     def _copy_anns(
         src: List[sly.api.volume_api.VolumeInfo],
@@ -811,11 +867,9 @@ def clone_volumes_with_annotations(
         return maybe_replace(src, dst, to_rename, existing)
 
     to_rename = {}
-    upload_volumes_tasks = []
+    upload_volumes_tasks = {}  # {task: batch size}
     for src_volume_infos in sly.batched(volume_infos):
         names = [info.name for info in src_volume_infos]
-        hashes = [info.hash for info in src_volume_infos]
-        metas = [info.meta for info in src_volume_infos]
         now = datetime.now().strftime("%Y_%m_%d_%H_%M_%S")
 
         if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] in [
@@ -837,21 +891,22 @@ def clone_volumes_with_annotations(
                     ):
                         to_rename[names[i]] = name
 
-        upload_volumes_tasks.append(
-            executor.submit(
-                _copy_volumes,
-                names=names,
-                hashes=hashes,
-                metas=metas,
-                infos=src_volume_infos,
-            )
+        task = executor.submit(
+            _copy_volumes,
+            names=names,
+            infos=src_volume_infos,
         )
+        upload_volumes_tasks[task] = len(src_volume_infos)
 
     local_executor = ThreadPoolExecutor(max_workers=5)
     replace_tasks = []
     src_id_to_dst_info = {}
     for task in as_completed(upload_volumes_tasks):
         src_volume_infos, uploaded_volume_infos = task.result()
+        if progress_cb is not None:
+            progress_cb(upload_volumes_tasks[task] - len(src_volume_infos))
+        if len(src_volume_infos) == 0:
+            continue
         for s, d in zip(src_volume_infos, uploaded_volume_infos):
             src_id_to_dst_info[s.id] = d
         replace_tasks.append(
@@ -865,7 +920,8 @@ def clone_volumes_with_annotations(
         if progress_cb is not None:
             progress_cb(len(src))
 
-    return [src_id_to_dst_info[info.id] for info in volume_infos]
+    # an item skipped because its name was taken during the copy has no copy
+    return [src_id_to_dst_info[info.id] for info in volume_infos if info.id in src_id_to_dst_info]
 
 
 def clone_pointclouds_with_annotations(
@@ -888,22 +944,37 @@ def clone_pointclouds_with_annotations(
     def _copy_pointclouds(names, infos):
         plain = [i for i, info in enumerate(infos) if not api_utils.is_octree_pointcloud(info)]
         octree = [i for i, info in enumerate(infos) if api_utils.is_octree_pointcloud(info)]
-        uploaded = {}
-        if len(plain) > 0:
-            plain_infos = api.pointcloud.upload_hashes(
+
+        def _add_by_hash(names, indices):
+            return api.pointcloud.upload_hashes(
                 dataset_id=dst_dataset_id,
-                names=[names[i] for i in plain],
-                hashes=[infos[i].hash for i in plain],
-                metas=[infos[i].meta for i in plain],
+                names=names,
+                hashes=[infos[i].hash for i in indices],
+                metas=[infos[i].meta for i in indices],
             )
-            uploaded.update(zip(plain, plain_infos))
-        if len(octree) > 0:
+
+        def _copy_by_id(names, indices):
             # An octree point cloud cannot be added by hash: copy the entity, which shares its octree.
-            octree_infos = api_utils.pointclouds_copy(
-                api, dst_dataset_id, [names[i] for i in octree], [infos[i] for i in octree]
+            return api_utils.pointclouds_copy(
+                api, dst_dataset_id, names, [infos[i] for i in indices]
             )
-            uploaded.update(zip(octree, octree_infos))
-        return infos, [uploaded[i] for i in range(len(infos))]
+
+        uploaded = {}
+        for indices, add_f in ((plain, _add_by_hash), (octree, _copy_by_id)):
+            if len(indices) == 0:
+                continue
+            if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] == JSONKEYS.CONFLICT_SKIP:
+                indices, added = add_skipping_taken_names(
+                    add_f,
+                    [names[i] for i in indices],
+                    indices,
+                    lambda: api.pointcloud.get_list(dst_dataset_id),
+                )
+            else:
+                added = add_f([names[i] for i in indices], indices)
+            uploaded.update(zip(indices, added))
+        added_indices = sorted(uploaded)
+        return [infos[i] for i in added_indices], [uploaded[i] for i in added_indices]
 
     def _copy_anns(src, dst):
         copied = api_utils.pointclouds_annotations_copy(
@@ -1046,7 +1117,7 @@ def clone_pointclouds_with_annotations(
             convert_json_info_cb=lambda x: x,
         )
     )
-    copy_pointcloud_tasks = []
+    copy_pointcloud_tasks = {}  # {task: batch size}
     to_rename = {}
     for src_pcd_infos in sly.batched(pointcloud_infos):
         names = [info.name for info in src_pcd_infos]
@@ -1071,14 +1142,17 @@ def clone_pointclouds_with_annotations(
                         to_rename[names[i]] = name
 
         related_names.update(names)
-        copy_pointcloud_tasks.append(
-            executor.submit(_copy_pointclouds, names=names, infos=src_pcd_infos)
-        )
+        task = executor.submit(_copy_pointclouds, names=names, infos=src_pcd_infos)
+        copy_pointcloud_tasks[task] = len(src_pcd_infos)
     local_executor = ThreadPoolExecutor(max_workers=5)
     replace_tasks = []
     src_id_to_dst_info = {}
     for task in as_completed(copy_pointcloud_tasks):
         src_pcd_infos, uploaded_pcd_infos = task.result()
+        if progress_cb is not None:
+            progress_cb(copy_pointcloud_tasks[task] - len(src_pcd_infos))
+        if len(src_pcd_infos) == 0:
+            continue
         for s, d in zip(src_pcd_infos, uploaded_pcd_infos):
             src_id_to_dst_info[s.id] = d
         replace_tasks.append(
@@ -1092,6 +1166,10 @@ def clone_pointclouds_with_annotations(
         if progress_cb is not None:
             progress_cb(len(src))
 
+    # an item skipped because its name was taken during the copy has no copy
+    pointcloud_infos = [info for info in pointcloud_infos if info.id in src_id_to_dst_info]
+    if len(pointcloud_infos) == 0:
+        return []
     if options[JSONKEYS.CLONE_ANNOTATIONS]:
         left_behind = api_utils.objects_count(api, src_dataset_id) - len(copied_objects)
         if left_behind > 0:
