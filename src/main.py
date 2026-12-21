@@ -1812,6 +1812,8 @@ def _find_tree(tree: Dict, src_dataset_ids: List[int]):
 
 
 def _count_items_in_tree(tree):
+    if not tree:
+        return 0
     count = 0
     for dataset, children in tree.items():
         count += dataset.items_count
@@ -2781,9 +2783,39 @@ def copy_or_move(state: Dict, move: bool = False):
         )
         src_dataset_ids = [item[JSONKEYS.ID] for item in dataset_items]
         datasets_tree = api.dataset.get_tree(src_project_id)
+        existing_dataset_ids = {ds.id for ds in flatten_tree(datasets_tree)}
+        missing_dataset_ids = [
+            ds_id for ds_id in src_dataset_ids if ds_id not in existing_dataset_ids
+        ]
+        if len(missing_dataset_ids) > 0:
+            # e.g. the same move was started twice and the first run already moved them
+            logger.warning(
+                "%d of %d selected datasets no longer exist in the source project "
+                "(already moved or deleted) and will be skipped: %s",
+                len(missing_dataset_ids),
+                len(src_dataset_ids),
+                missing_dataset_ids,
+                extra={"project_id": src_project_id, "dataset_ids": missing_dataset_ids},
+            )
         datasets_tree = _find_tree(datasets_tree, src_dataset_ids)
-        items_to_create += _count_items_in_tree(datasets_tree)
-        project_meta = merge_project_meta(src_project_id, dst_project_id)
+        if not datasets_tree:
+            datasets_tree = None
+            dataset_items = []
+        else:
+            items_to_create += _count_items_in_tree(datasets_tree)
+            project_meta = merge_project_meta(src_project_id, dst_project_id)
+        if (
+            len(dataset_items) == 0
+            and len(project_items) == 0
+            and len(image_items) == 0
+            and len(collection_image_items) == 0
+        ):
+            logger.warning(
+                "Nothing to %s: none of the selected datasets exist in the source project",
+                options[JSONKEYS.TRANSFER_MODE],
+                extra={"project_id": src_project_id, "dataset_ids": src_dataset_ids},
+            )
+            return
 
     if len(image_items) > 0 or len(collection_image_items) > 0:
         src_project_infos.setdefault(
