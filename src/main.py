@@ -1945,6 +1945,7 @@ def copy_project_with_replace(
     progress_cb=None,
     existing_projects=None,
     datasets_tree=None,
+    project_meta: Optional[sly.ProjectMeta] = None,
 ) -> List[CreatedDataset]:
     if dst_project_id is None and dst_workspace_id == src_project_info.workspace_id:
         logger.warning(
@@ -1960,7 +1961,8 @@ def copy_project_with_replace(
         datasets_tree = run_in_executor(api.dataset.get_tree, src_project_info.id)
     if dst_project_id is not None:
         # copy project to existing project or existing dataset
-        project_meta = merge_project_meta(src_project_info.id, dst_project_id)
+        if project_meta is None:
+            project_meta = merge_project_meta(src_project_info.id, dst_project_id)
         created_dataset = run_in_executor(
             api_utils.create_dataset,
             api,
@@ -2050,6 +2052,7 @@ def copy_project_with_skip(
     progress_cb=None,
     existing_projects=None,
     datasets_tree=None,
+    project_meta: Optional[sly.ProjectMeta] = None,
 ):
     perserve_date = options.get(JSONKEYS.PRESERVE_SRC_DATE, False)
     project_type = src_project_info.type
@@ -2070,9 +2073,10 @@ def copy_project_with_skip(
                 },
             )
             return []
-        project_meta = run_in_executor(
-            merge_project_meta, src_project_info.id, dst_project_id
-        )
+        if project_meta is None:
+            project_meta = run_in_executor(
+                merge_project_meta, src_project_info.id, dst_project_id
+            )
         created_dataset = run_in_executor(
             api_utils.create_dataset,
             api,
@@ -2152,6 +2156,7 @@ def copy_project(
     progress_cb=None,
     existing_projects=None,
     datasets_tree=None,
+    project_meta: Optional[sly.ProjectMeta] = None,
 ) -> List[CreatedDataset]:
     if dst_project_id is not None:
         assign_workflow(src_project_info.id, dst_project_id)
@@ -2167,6 +2172,7 @@ def copy_project(
             progress_cb,
             existing_projects,
             datasets_tree,
+            project_meta,
         )
     if options[JSONKEYS.CONFLICT_RESOLUTION_MODE] == JSONKEYS.CONFLICT_SKIP:
         return copy_project_with_skip(
@@ -2178,14 +2184,16 @@ def copy_project(
             progress_cb,
             existing_projects,
             datasets_tree,
+            project_meta,
         )
     perserve_date = options.get(JSONKEYS.PRESERVE_SRC_DATE, False)
     project_type = src_project_info.type
     created_datasets = []
     if dst_project_id is not None:
-        project_meta = run_in_executor(
-            merge_project_meta, src_project_info.id, dst_project_id
-        )
+        if project_meta is None:
+            project_meta = run_in_executor(
+                merge_project_meta, src_project_info.id, dst_project_id
+            )
         created_dataset = run_in_executor(
             api_utils.create_dataset,
             api,
@@ -2257,6 +2265,7 @@ def move_project(
     options: Dict,
     progress_cb=None,
     existing_projects=None,
+    project_meta: Optional[sly.ProjectMeta] = None,
 ) -> List[CreatedDataset]:
     if dst_project_id is not None:
         assign_workflow(src_project_info.id, dst_project_id)
@@ -2278,6 +2287,7 @@ def move_project(
         progress_cb=progress_cb,
         existing_projects=existing_projects,
         datasets_tree=datasets_tree,
+        project_meta=project_meta,
     )
     if dst_project_id == src_project_info.id or dst_dataset_id in [
         ds.id for ds in flatten_tree(datasets_tree)
@@ -2767,7 +2777,6 @@ def copy_or_move(state: Dict, move: bool = False):
         src_project_infos[project_id] = project_info
         if project_info.items_count is not None:
             items_to_create += project_info.items_count
-        # project meta is merged in the copy function
     existing_projects = None
     if (
         len(project_items) > 0
@@ -2831,6 +2840,19 @@ def copy_or_move(state: Dict, move: bool = False):
 
     if len(project_items) > 0:
         f = move_project if move else copy_project
+        project_metas: Dict[int, sly.ProjectMeta] = {}
+        if dst_project_id is not None:
+            # updating a project meta disables every class and tag missing from it,
+            # so merge the metas one by one before the parallel copy starts
+            for item in project_items:
+                merged = merge_project_meta(item[JSONKEYS.ID], dst_project_id)
+                project_metas[item[JSONKEYS.ID]] = merged
+            # every copy gets the final classes and tags, but keeps its own project settings:
+            # the labeling interface decides how video annotations are uploaded
+            project_metas = {
+                project_id: merged.clone(project_settings=meta.project_settings)
+                for project_id, meta in project_metas.items()
+            }
         with ThreadPoolExecutor() as local_executor:
             tasks = []
             for item in project_items:
@@ -2845,6 +2867,7 @@ def copy_or_move(state: Dict, move: bool = False):
                         options=options,
                         progress_cb=_progress_cb,
                         existing_projects=existing_projects,
+                        project_meta=project_metas.get(item[JSONKEYS.ID]),
                     )
                 )
             for task in as_completed(tasks):
